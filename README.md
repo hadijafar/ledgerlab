@@ -1,0 +1,99 @@
+# LedgerLab
+
+**A correctness-first educational ledger demonstrating double-entry transfers, idempotency, reversals, and reconciliation.**
+
+LedgerLab is a portfolio project for exploring the engineering principles behind financial ledgers. It uses synthetic demo data only: it does not connect to banks, process payments, or move real money. It is an educational simulation, not a production financial system.
+
+## What it demonstrates
+
+- Double-entry journal lines for posted transfers: each transfer has equal debit and credit amounts.
+- Atomic transfer handling using a database transaction.
+- Durable idempotency keys scoped to the local demo identity; replays of the same request return the original result, while a changed request conflicts.
+- Concurrent account coordination using database row locks to protect against overspending.
+- Compensating reversals that append new journal entries rather than editing the original posted entries.
+- A PostgreSQL-backed transactional outbox record written alongside transfer and reversal changes.
+- A reconciliation endpoint that compares the account projection with a replay of journal effects.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  UI[React + TypeScript + Vite] -->|REST| API[Kotlin + Spring Boot]
+  API -->|transactional JDBC| DB[(PostgreSQL)]
+  API -->|atomic ledger writes| L[Transfers + journal + balances]
+  API -->|same DB transaction| O[Outbox records]
+```
+
+The initial design is a modular monolith. The backend uses Kotlin, Spring Boot, Gradle, JDBC, and Flyway. PostgreSQL stores the ledger and projections; the frontend is React and TypeScript.
+
+### Accounting convention
+
+Accounts use a simple customer-balance (liability-style) convention: a debit decreases the source customer balance and a credit increases the destination customer balance. Transfers are CAD-only, and cross-currency operations are rejected. Account balance values are stored as integer minor units (cents).
+
+The demo migration seeds balances directly. Reconciliation currently treats those seeded amounts as fixed opening balances and replays subsequent journal effects; modeling opening balances as explicit journal transactions is a known improvement.
+
+## Run locally
+
+Prerequisites: JDK 23, Docker Desktop with its engine running, Node.js 20+, and npm. The Gradle wrapper is included.
+
+1. Start the database:
+   ```bash
+   docker compose -f infra/docker-compose.yml up -d
+   ```
+2. Start the API from the repository root:
+   ```bash
+   ./gradlew bootRun
+   ```
+   Flyway creates the schema and seeds two synthetic CAD demo accounts. The API listens on `http://localhost:8080`.
+3. In another terminal, start the frontend:
+   ```bash
+   cd frontend
+   npm install
+   npm run dev
+   ```
+4. Open `http://localhost:5173`.
+
+Local database settings can be overridden with `DATABASE_URL`, `DATABASE_USER`, `DATABASE_PASSWORD`, and `PORT`. Compose credentials are development defaults only; do not reuse them outside local development.
+
+## Try a transfer
+
+The UI lets you transfer between the two seeded demo accounts and request a reversal. The transfer API requires an `Idempotency-Key` header. Example:
+
+```bash
+curl -X POST http://localhost:8080/api/transfers \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: demo-transfer-001' \
+  -d '{"sourceAccountId":"10000000-0000-0000-0000-000000000001","destinationAccountId":"10000000-0000-0000-0000-000000000002","amountMinor":5000,"currency":"CAD"}'
+```
+
+The amount is in minor units: `5000` means CAD $50.00. Repeating the same key and request returns the existing transfer; using that key with different request data returns `IDEMPOTENCY_KEY_CONFLICT`.
+
+## API overview
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET` | `/api/accounts` | List demo accounts and projected balances |
+| `GET` | `/api/accounts/{id}/transactions` | List transfers associated with an account |
+| `POST` | `/api/transfers` | Post an idempotent CAD transfer |
+| `GET` | `/api/transfers/{id}` | Read a transfer result |
+| `POST` | `/api/transfers/{id}/reverse` | Append a compensating transfer, if eligible |
+| `GET` | `/api/journal-transactions/{journalTransactionId}` | Read journal lines by journal transaction ID |
+| `POST` | `/api/accounts/{id}/reconciliation` | Run reconciliation for an account |
+
+A reversal is rejected if it would make the receiving account balance negative. Original journal entries are retained. The transfer response currently does not include its journal transaction ID, so journal inspection is most practical through the database until that response/UI flow is improved.
+
+## Tests and current status
+
+Run backend checks with `./gradlew test` and build the frontend with `cd frontend && npm run build`.
+
+The project currently builds, but automated backend tests have **not yet been implemented**. PostgreSQL-backed integration tests should verify balanced entries, rollback on failure, insufficient funds, sequential and concurrent idempotency, concurrent overspending, reversal uniqueness and history preservation, and reconciliation discrepancy detection.
+
+## Known gaps and next steps
+
+- Add unit and PostgreSQL/Testcontainers integration tests for accounting invariants and concurrency.
+- Represent initial balances as explicit opening-balance journal entries and remove hard-coded reconciliation assumptions.
+- Return the journal transaction reference from transfer responses and add journal/reconciliation views to the UI.
+- Add an outbox publisher with retry and inspectable status. Outbox rows are currently recorded, but are not published; Kafka, consumer deduplication, and delivery guarantees are not implemented.
+- Replace the local demo identity with real authentication only if the project scope later calls for it; the current identity is not production authentication.
+
+No claims of production readiness, regulatory compliance, security certification, or high-scale performance are made.
