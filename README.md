@@ -26,11 +26,13 @@ flowchart LR
 
 The initial design is a modular monolith. The backend uses Kotlin, Spring Boot, Gradle, JDBC, and Flyway. PostgreSQL stores the ledger and projections; the frontend is React and TypeScript.
 
-### Accounting convention
+#See [the accounting model](docs/accounting-model.md) and [architecture notes](docs/architecture.md) for more detail.
+
+## Accounting convention
 
 Accounts use a simple customer-balance (liability-style) convention: a debit decreases the source customer balance and a credit increases the destination customer balance. Transfers are CAD-only, and cross-currency operations are rejected. Account balance values are stored as integer minor units (cents).
 
-The demo migration seeds balances directly. Reconciliation currently treats those seeded amounts as fixed opening balances and replays subsequent journal effects; modeling opening balances as explicit journal transactions is a known improvement.
+Seeded balances are represented by balanced opening journal entries against a control account, so reconciliation derives balances from journal history rather than hard-coded opening amounts.
 
 ## Run locally
 
@@ -79,21 +81,21 @@ The amount is in minor units: `5000` means CAD $50.00. Repeating the same key an
 | `POST` | `/api/transfers/{id}/reverse` | Append a compensating transfer, if eligible |
 | `GET` | `/api/journal-transactions/{journalTransactionId}` | Read journal lines by journal transaction ID |
 | `POST` | `/api/accounts/{id}/reconciliation` | Run reconciliation for an account |
+| `GET` | `/api/outbox` | Inspect the latest local outbox processing statuses |
 
-A reversal is rejected if it would make the receiving account balance negative. Original journal entries are retained. The transfer response currently does not include its journal transaction ID, so journal inspection is most practical through the database until that response/UI flow is improved.
+A reversal is rejected if it would make the receiving account balance negative. Original journal entries are retained. Transfer results include their journal transaction ID, and the UI can expand an activity item to inspect its debit and credit lines.
 
 ## Tests and current status
 
 Run backend checks with `./gradlew test` and build the frontend with `cd frontend && npm run build`.
 
-The project currently builds, but automated backend tests have **not yet been implemented**. PostgreSQL-backed integration tests should verify balanced entries, rollback on failure, insufficient funds, sequential and concurrent idempotency, concurrent overspending, reversal uniqueness and history preservation, and reconciliation discrepancy detection.
+PostgreSQL/Testcontainers integration tests verify balanced entries, idempotent retry and conflict behavior, insufficient-funds rollback, concurrent overspending prevention, reversal history preservation, and reconciliation discrepancy detection. Further testing of simultaneous same-key retries and injected publisher failures remains useful.
 
 ## Known gaps and next steps
 
-- Add unit and PostgreSQL/Testcontainers integration tests for accounting invariants and concurrency.
-- Represent initial balances as explicit opening-balance journal entries and remove hard-coded reconciliation assumptions.
-- Return the journal transaction reference from transfer responses and add journal/reconciliation views to the UI.
-- Add an outbox publisher with retry and inspectable status. Outbox rows are currently recorded, but are not published; Kafka, consumer deduplication, and delivery guarantees are not implemented.
+- Add more concurrency tests, particularly simultaneous same-key requests and retry-after-timeout behavior.
+- The local outbox adapter logs handed-off events and records status; it is not durable downstream delivery. Kafka, consumer deduplication, and downstream delivery guarantees are not implemented.
+- The outbox status endpoint is API-only; add a UI view if useful for a demo.
 - Replace the local demo identity with real authentication only if the project scope later calls for it; the current identity is not production authentication.
 
 No claims of production readiness, regulatory compliance, security certification, or high-scale performance are made.

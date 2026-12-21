@@ -1,0 +1,115 @@
+package dev.ledgerlab
+
+import com.fasterxml.jackson.databind.ObjectMapper
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc
+import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.http.MediaType
+import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.test.context.DynamicPropertyRegistry
+import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.post
+import org.testcontainers.containers.PostgreSQLContainer
+import org.testcontainers.junit.jupiter.Container
+import org.testcontainers.junit.jupiter.Testcontainers
+import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+
+@Testcontainers
+@SpringBootTest
+@AutoConfigureMockMvc
+class LedgerApiIntegrationTest {
+    @Autowired lateinit var mvc: MockMvc
+    @Autowired lateinit var db: JdbcTemplate
+    @Autowired lateinit var mapper: ObjectMapper
+
+    @Test fun `transfer is balanced and idempotent`() {
+        val key = UUID.randomUUID().toString()
+        val request = """{"sourceAccountId":"$SOURCE","destinationAccountId":"$DEST","amountMinor":1234,"currency":"CAD"}"""
+        val first = mvc.post("/api/transfers") { header("Idempotency-Key", key); contentType = MediaType.APPLICATION_JSON; content = request }
+            .andExpect { status { isOk() } }.andReturn().response.contentAsString
+        val id = mapper.readTree(first)["id"].asText()
+        val second = mvc.post("/api/transfers") { header("Idempotency-Key", key); contentType = MediaType.APPLICATION_JSON; content = request }
+            .andExpect { status { isOk() } }.andReturn().response.contentAsString
+        assertEquals(id, mapper.readTree(second)["id"].asText())
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM transfer WHERE id=?", Int::class.java, UUID.fromString(id)))
+        val totals = db.queryForMap("SELECT SUM(CASE WHEN entry_side='DEBIT' THEN amount_minor ELSE 0 END) AS debit, SUM(CASE WHEN entry_side='CREDIT' THEN amount_minor ELSE 0 END) AS credit FROM journal_entry WHERE journal_transaction_id IN (SELECT id FROM journal_transaction WHERE transfer_id=?)", UUID.fromString(id))
+        assertEquals(1234L, (totals["debit"] as Number).toLong())
+        assertEquals(1234L, (totals["credit"] as Number).toLong())
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM outbox_event WHERE aggregate_id=?", Int::class.java, UUID.fromString(id)))
+    }
+
+    @Test fun `insufficient transfer does not leave partial records`() {
+        val key = UUID.randomUUID().toString()
+        val before = db.queryForObject("SELECT count(*) FROM transfer", Int::class.java)
+        val body = """{"sourceAccountId":"$SOURCE","destinationAccountId":"$DEST","amountMinor":99999999,"currency":"CAD"}"""
+        mvc.post("/api/transfers") { header("Idempotency-Key", key); contentType = MediaType.APPLICATION_JSON; content = body }
+            .andExpect { status { isConflict() } }
+        assertEquals(before, db.queryForObject("SELECT count(*) FROM transfer", Int::class.java))
+        assertEquals(0, db.queryForObject("SELECT count(*) FROM idempotency_record WHERE idempotency_key=?", Int::class.java, key))
+    }
+
+    @Test fun `concurrent transfers cannot overspend source account`() {
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val barrier = java.util.concurrent.CountDownLatch(1)
+            val requests = (1..2).map { index -> Callable {
+                barrier.await()
+                mvc.post("/api/transfers") {
+                    header("Idempotency-Key", "concurrent-${UUID.randomUUID()}-$index")
+                    contentType = MediaType.APPLICATION_JSON
+                    content = """{"sourceAccountId":"$SOURCE","destinationAccountId":"$DEST","amountMinor":150000,"currency":"CAD"}"""
+                }.andReturn().response.status
+            } }
+            val futures = requests.map { pool.submit(it) }
+            barrier.countDown()
+            val statuses = futures.map { it.get() }.sorted()
+            assertEquals(listOf(200, 409), statuses)
+            assertTrue(db.queryForObject("SELECT balance_minor FROM account WHERE id=?", Long::class.java, SOURCE)!! >= 0L)
+        } finally { pool.shutdownNow() }
+    }
+
+    @Test fun `reconciliation reports a projection discrepancy`() {
+        val original = db.queryForObject("SELECT balance_minor FROM account WHERE id=?", Long::class.java, SOURCE)!!
+        try {
+            db.update("UPDATE account SET balance_minor=balance_minor+17 WHERE id=?", SOURCE)
+            val response = mvc.post("/api/accounts/$SOURCE/reconciliation").andExpect { status { isOk() } }.andReturn().response.contentAsString
+            val json = mapper.readTree(response)
+            assertEquals("DISCREPANCY", json["status"].asText())
+            assertEquals(-17L, json["differenceMinor"].asLong())
+        } finally { db.update("UPDATE account SET balance_minor=? WHERE id=?", original, SOURCE) }
+    }
+
+    @Test fun `changed payload conflicts and reversal preserves original entries`() {
+        val key = UUID.randomUUID().toString()
+        val body = """{"sourceAccountId":"$SOURCE","destinationAccountId":"$DEST","amountMinor":700,"currency":"CAD"}"""
+        val response = mvc.post("/api/transfers") { header("Idempotency-Key", key); contentType = MediaType.APPLICATION_JSON; content = body }.andReturn().response
+        assertEquals(200, response.status)
+        val id = UUID.fromString(mapper.readTree(response.contentAsString)["id"].asText())
+        val originalEntries = db.queryForObject("SELECT count(*) FROM journal_entry WHERE journal_transaction_id=(SELECT id FROM journal_transaction WHERE transfer_id=?)", Int::class.java, id)
+        val changed = body.replace("700", "701")
+        mvc.post("/api/transfers") { header("Idempotency-Key", key); contentType = MediaType.APPLICATION_JSON; content = changed }
+            .andExpect { status { isConflict() } }
+        val reversal = mvc.post("/api/transfers/$id/reverse").andExpect { status { isOk() } }.andReturn().response
+        assertNotNull(mapper.readTree(reversal.contentAsString)["id"])
+        assertEquals(originalEntries, db.queryForObject("SELECT count(*) FROM journal_entry WHERE journal_transaction_id=(SELECT id FROM journal_transaction WHERE transfer_id=?)", Int::class.java, id))
+        mvc.post("/api/transfers/$id/reverse").andExpect { status { isConflict() } }
+    }
+
+    companion object {
+        private val SOURCE = UUID.fromString("10000000-0000-0000-0000-000000000001")
+        private val DEST = UUID.fromString("10000000-0000-0000-0000-000000000002")
+        @Container @JvmStatic val postgres = PostgreSQLContainer<Nothing>("postgres:16-alpine").apply {
+            withDatabaseName("ledgerlab"); withUsername("ledgerlab"); withPassword("ledgerlab")
+        }
+        @JvmStatic @DynamicPropertySource fun properties(registry: DynamicPropertyRegistry) {
+            registry.add("spring.datasource.url", postgres::getJdbcUrl)
+            registry.add("spring.datasource.username", postgres::getUsername)
+            registry.add("spring.datasource.password", postgres::getPassword)
+        }
+    }
+}

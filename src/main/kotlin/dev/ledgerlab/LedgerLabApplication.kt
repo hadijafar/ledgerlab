@@ -5,6 +5,9 @@ import org.springframework.boot.runApplication
 import org.springframework.context.annotation.Bean
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.scheduling.annotation.EnableScheduling
+import org.springframework.scheduling.annotation.Scheduled
+import org.slf4j.LoggerFactory
 import org.springframework.web.bind.annotation.*
 import org.springframework.http.HttpStatus
 import org.springframework.web.bind.annotation.ResponseStatus
@@ -12,6 +15,7 @@ import java.security.MessageDigest
 import java.util.UUID
 
 @SpringBootApplication
+@EnableScheduling
 class LedgerLabApplication
 fun main(args: Array<String>) { runApplication<LedgerLabApplication>(*args) }
 
@@ -22,18 +26,22 @@ class Errors {
 }
 class LedgerError(val code: String, override val message: String, val status: HttpStatus = HttpStatus.BAD_REQUEST) : RuntimeException(message)
 data class TransferRequest(val sourceAccountId: UUID, val destinationAccountId: UUID, val amountMinor: Long, val currency: String = "CAD")
-data class TransferResult(val id: UUID, val sourceAccountId: UUID, val destinationAccountId: UUID, val amountMinor: Long, val currency: String, val status: String, val reversalOfTransferId: UUID? = null)
+data class TransferResult(val id: UUID, val journalTransactionId: UUID, val sourceAccountId: UUID, val destinationAccountId: UUID, val amountMinor: Long, val currency: String, val status: String, val reversalOfTransferId: UUID? = null)
 
 @RestController
 @RequestMapping("/api")
 class LedgerApi(private val db: JdbcTemplate) {
     private val demoUser = UUID.fromString("00000000-0000-0000-0000-000000000001")
 
-    @GetMapping("/accounts") fun accounts() = db.query("SELECT id, name, currency, status, balance_minor AS balanceMinor FROM account WHERE owner_id=? ORDER BY name", { rs, _ -> mapOf("id" to rs.getObject("id"), "name" to rs.getString("name"), "currency" to rs.getString("currency").trim(), "status" to rs.getString("status"), "balanceMinor" to rs.getLong("balanceMinor")) }, demoUser)
+    @GetMapping("/accounts") fun accounts() = db.query("SELECT id, name, currency, status, balance_minor AS balanceMinor FROM account WHERE owner_id=? AND account_type='CUSTOMER' ORDER BY name", { rs, _ -> mapOf("id" to rs.getObject("id"), "name" to rs.getString("name"), "currency" to rs.getString("currency").trim(), "status" to rs.getString("status"), "balanceMinor" to rs.getLong("balanceMinor")) }, demoUser)
 
-    @GetMapping("/accounts/{id}/transactions") fun transactions(@PathVariable id: UUID) = db.query("SELECT t.id, t.source_account_id, t.destination_account_id, t.amount_minor, t.currency, t.status, t.reversal_of_transfer_id, t.created_at FROM transfer t WHERE t.source_account_id=? OR t.destination_account_id=? ORDER BY t.created_at DESC", { rs, _ -> mapOf("id" to rs.getObject("id"), "sourceAccountId" to rs.getObject("source_account_id"), "destinationAccountId" to rs.getObject("destination_account_id"), "amountMinor" to rs.getLong("amount_minor"), "currency" to rs.getString("currency").trim(), "status" to rs.getString("status"), "reversalOfTransferId" to rs.getObject("reversal_of_transfer_id"), "createdAt" to rs.getTimestamp("created_at").toInstant()) }, id, id)
+    @GetMapping("/accounts/{id}/transactions") fun transactions(@PathVariable id: UUID): List<Map<String, Any?>> {
+        if (account(id).first != demoUser) throw LedgerError("ACCOUNT_NOT_FOUND", "Account not found.", HttpStatus.NOT_FOUND)
+        return db.query("SELECT t.id, jt.id AS journal_id, t.source_account_id, t.destination_account_id, t.amount_minor, t.currency, t.status, t.reversal_of_transfer_id, t.created_at FROM transfer t JOIN journal_transaction jt ON jt.transfer_id=t.id WHERE t.source_account_id=? OR t.destination_account_id=? ORDER BY t.created_at DESC", { rs, _ -> mapOf("id" to rs.getObject("id"), "journalTransactionId" to rs.getObject("journal_id"), "sourceAccountId" to rs.getObject("source_account_id"), "destinationAccountId" to rs.getObject("destination_account_id"), "amountMinor" to rs.getLong("amount_minor"), "currency" to rs.getString("currency").trim(), "status" to rs.getString("status"), "reversalOfTransferId" to rs.getObject("reversal_of_transfer_id"), "createdAt" to rs.getTimestamp("created_at").toInstant()) }, id, id)
+    }
 
     @GetMapping("/transfers/{id}") fun transfer(@PathVariable id: UUID): TransferResult = result(id)
+    @GetMapping("/outbox") fun outbox() = db.query("SELECT id,event_type,aggregate_id,created_at,published_at,attempt_count,last_error FROM outbox_event ORDER BY created_at DESC LIMIT 100", { rs, _ -> mapOf("id" to rs.getObject("id"), "eventType" to rs.getString("event_type"), "aggregateId" to rs.getObject("aggregate_id"), "createdAt" to rs.getTimestamp("created_at").toInstant(), "publishedAt" to rs.getTimestamp("published_at")?.toInstant(), "attemptCount" to rs.getInt("attempt_count"), "lastError" to rs.getString("last_error")) })
     @GetMapping("/journal-transactions/{id}") fun journal(@PathVariable id: UUID) = db.query("SELECT jt.id AS journal_id, jt.transaction_type, je.account_id, je.entry_side, je.amount_minor, je.currency FROM journal_transaction jt JOIN journal_entry je ON je.journal_transaction_id=jt.id WHERE jt.id=? ORDER BY je.entry_side", { rs, _ -> mapOf("journalTransactionId" to rs.getObject("journal_id"), "type" to rs.getString("transaction_type"), "accountId" to rs.getObject("account_id"), "side" to rs.getString("entry_side"), "amountMinor" to rs.getLong("amount_minor"), "currency" to rs.getString("currency").trim()) }, id)
 
     @PostMapping("/transfers") @Transactional
@@ -85,8 +93,7 @@ class LedgerApi(private val db: JdbcTemplate) {
     fun reconcile(@PathVariable id: UUID): Map<String, Any> {
         val a = account(id); if (a.first != demoUser) throw LedgerError("ACCOUNT_NOT_OWNED", "Account not found.", HttpStatus.NOT_FOUND)
         val net = db.queryForObject("SELECT COALESCE(SUM(CASE WHEN je.account_id=? AND je.entry_side='CREDIT' THEN je.amount_minor WHEN je.account_id=? AND je.entry_side='DEBIT' THEN -je.amount_minor ELSE 0 END),0) FROM journal_entry je JOIN journal_transaction jt ON jt.id=je.journal_transaction_id", Long::class.java, id, id) ?: 0L
-        val opening = if (id == UUID.fromString("10000000-0000-0000-0000-000000000001")) 250000L else 125000L
-        val expected = opening + net; val difference = expected - a.third; val run=UUID.randomUUID()
+        val expected = net; val difference = expected - a.third; val run=UUID.randomUUID()
         db.update("INSERT INTO reconciliation_run(id,account_id,status,expected_balance_minor,actual_balance_minor,difference_minor) VALUES (?,?,?,?,?,?)", run,id,if(difference==0L) "MATCHED" else "DISCREPANCY",expected,a.third,difference)
         return mapOf("id" to run,"accountId" to id,"status" to if(difference==0L) "MATCHED" else "DISCREPANCY","expectedBalanceMinor" to expected,"actualBalanceMinor" to a.third,"differenceMinor" to difference)
     }
@@ -96,6 +103,6 @@ class LedgerApi(private val db: JdbcTemplate) {
     private fun account(id: UUID): Triple<UUID,String,Long> = db.query("SELECT owner_id,status,balance_minor FROM account WHERE id=?", { r,_ -> Triple(r.getObject(1,UUID::class.java),r.getString(2),r.getLong(3)) }, id).firstOrNull() ?: throw LedgerError("ACCOUNT_NOT_FOUND", "Account not found.", HttpStatus.NOT_FOUND)
     private fun entry(j: UUID,a: UUID,side:String,amount:Long) { db.update("INSERT INTO journal_entry(id,journal_transaction_id,account_id,entry_side,amount_minor,currency) VALUES (?,?,?,?,?,'CAD')",UUID.randomUUID(),j,a,side,amount) }
     private fun event(type:String,id:UUID,payload:String) { db.update("INSERT INTO outbox_event(id,event_type,aggregate_id,payload) VALUES (?,?,?,?::jsonb)",UUID.randomUUID(),type,id,payload) }
-    private fun result(id: UUID): TransferResult = db.query("SELECT id,source_account_id,destination_account_id,amount_minor,currency,status,reversal_of_transfer_id FROM transfer WHERE id=?", {r,_ -> TransferResult(r.getObject(1,UUID::class.java),r.getObject(2,UUID::class.java),r.getObject(3,UUID::class.java),r.getLong(4),r.getString(5).trim(),r.getString(6),r.getObject(7,UUID::class.java))}, id).first()
+    private fun result(id: UUID): TransferResult = db.query("SELECT t.id,jt.id AS journal_id,t.source_account_id,t.destination_account_id,t.amount_minor,t.currency,t.status,t.reversal_of_transfer_id FROM transfer t JOIN journal_transaction jt ON jt.transfer_id=t.id WHERE t.id=?", {r,_ -> TransferResult(r.getObject(1,UUID::class.java),r.getObject("journal_id",UUID::class.java),r.getObject(3,UUID::class.java),r.getObject(4,UUID::class.java),r.getLong(5),r.getString(6).trim(),r.getString(7),r.getObject(8,UUID::class.java))}, id).first()
     private fun sha256(s:String)=MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString(""){"%02x".format(it)}
 }
