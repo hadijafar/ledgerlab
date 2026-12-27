@@ -6,7 +6,7 @@ LedgerLab is a Kotlin/Spring modular monolith. PostgreSQL is the source of durab
 
 The transfer service validates request fields and the demo identity, claims the caller-scoped idempotency key, then locks both accounts in stable UUID order. It checks account state and funds before writing the transfer, journal transaction, balanced journal entries, projections, outbox event, and original idempotent result in one database transaction. A database uniqueness constraint makes the idempotency key unique within its scope. A same-key payload mismatch conflicts; a repeated matching request returns the existing result.
 
-The application does not make network calls while holding account locks. The current outbox adapter is a local logging publisher, not Kafka. Its processing status indicates local handoff only and must not be interpreted as durable downstream delivery.
+The application does not make network calls while holding account locks. A scheduled outbox dispatcher publishes after the ledger transaction commits. The default adapter logs locally; the `kafka` profile hands events to Kafka keyed by aggregate ID. A successful Kafka send followed by a failed database acknowledgement can cause a duplicate send, so delivery is at-least-once, not exactly-once.
 
 ## Reversal and reconciliation
 
@@ -16,4 +16,4 @@ Opening balances and transactions are journaled. Reconciliation derives each cus
 
 ## Current boundaries
 
-Authentication is a fixed local demo identity. There is no Kafka broker, consumer, external event delivery guarantee, multi-currency accounting, real payment connection, or production-grade security. Integration tests use PostgreSQL via Testcontainers and therefore require Docker.
+Kafka consumers persist a `(consumer_name, event_id)` receipt before acknowledging; replayed messages are deduplicated. Listener exceptions retry three times with a one-second fixed backoff and then route to `<topic>.DLT`. DLT inspection/replay is manual. Authentication is a fixed local demo identity. There is no real payment connection or production-grade security. Integration tests use PostgreSQL via Testcontainers and therefore require Docker; broker wiring is currently smoke-tested locally rather than broker-tested in CI.

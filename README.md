@@ -44,9 +44,9 @@ Prerequisites: JDK 23, Docker Desktop with its engine running, Node.js 20+, and 
    ```
 2. Start the API from the repository root:
    ```bash
-   ./gradlew bootRun
+   SPRING_PROFILES_ACTIVE=kafka ./gradlew bootRun
    ```
-   Flyway creates the schema and seeds two synthetic CAD demo accounts. The API listens on `http://localhost:8080`.
+   Flyway creates the schema and seeds two synthetic CAD demo accounts. The API listens on `http://localhost:8080`. Kafka is configured at `localhost:9092`; the `kafka` profile uses topic `ledgerlab.events` and group `ledgerlab-ledger-audit`. For a local run without Kafka, use `./gradlew bootRun`; the local logging adapter will hand off outbox events instead.
 3. In another terminal, start the frontend:
    ```bash
    cd frontend
@@ -81,7 +81,8 @@ The amount is in minor units: `5000` means CAD $50.00. Repeating the same key an
 | `POST` | `/api/transfers/{id}/reverse` | Append a compensating transfer, if eligible |
 | `GET` | `/api/journal-transactions/{journalTransactionId}` | Read journal lines by journal transaction ID |
 | `POST` | `/api/accounts/{id}/reconciliation` | Run reconciliation for an account |
-| `GET` | `/api/outbox` | Inspect the latest local outbox processing statuses |
+| `GET` | `/api/outbox` | Inspect pending/published outbox rows and errors |
+| `GET` | `/api/events/processed` | Inspect events recorded by the deduplicating audit consumer |
 
 A reversal is rejected if it would make the receiving account balance negative. Original journal entries are retained. Transfer results include their journal transaction ID, and the UI can expand an activity item to inspect its debit and credit lines.
 
@@ -89,13 +90,13 @@ A reversal is rejected if it would make the receiving account balance negative. 
 
 Run backend checks with `./gradlew test` and build the frontend with `cd frontend && npm run build`.
 
-PostgreSQL/Testcontainers integration tests verify balanced entries, idempotent retry and conflict behavior, insufficient-funds rollback, concurrent overspending prevention, reversal history preservation, and reconciliation discrepancy detection. Further testing of simultaneous same-key retries and injected publisher failures remains useful.
+PostgreSQL/Testcontainers integration tests verify balanced entries, sequential and simultaneous same-key retries, payload conflicts, insufficient-funds rollback, concurrent overspending prevention, reversal history preservation, consumer deduplication, and reconciliation discrepancy detection. Kafka is exercised locally through Docker Compose; the automated suite does not currently boot a Kafka broker.
 
 ## Known gaps and next steps
 
-- Add more concurrency tests, particularly simultaneous same-key requests and retry-after-timeout behavior.
-- The local outbox adapter logs handed-off events and records status; it is not durable downstream delivery. Kafka, consumer deduplication, and downstream delivery guarantees are not implemented.
-- The outbox status endpoint is API-only; add a UI view if useful for a demo.
+- Kafka delivery is at-least-once: a broker send can succeed before the database marks an outbox row published, so duplicate messages are possible. The consumer deduplicates by stable event ID in PostgreSQL.
+- Kafka listener processing retries three times with a one-second fixed backoff, then publishes to the corresponding `.DLT` topic. DLT inspection/replay tooling and automated broker-based failure tests are not yet included.
+- Outbox and consumer status are API-only; add a UI view if useful for a demo.
 - Replace the local demo identity with real authentication only if the project scope later calls for it; the current identity is not production authentication.
 
 No claims of production readiness, regulatory compliance, security certification, or high-scale performance are made.

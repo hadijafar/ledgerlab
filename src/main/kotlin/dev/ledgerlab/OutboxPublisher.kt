@@ -10,6 +10,7 @@ import java.util.UUID
 /** Replace this local logging adapter with Kafka or another transport without changing ledger writes. */
 interface EventPublisher { fun publish(id: UUID, type: String, aggregateId: UUID, payload: String) }
 @Component
+@org.springframework.context.annotation.Profile("!kafka")
 class LocalLoggingEventPublisher : EventPublisher {
     private val log = LoggerFactory.getLogger(javaClass)
     override fun publish(id: UUID, type: String, aggregateId: UUID, payload: String) {

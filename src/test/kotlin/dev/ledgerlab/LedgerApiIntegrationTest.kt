@@ -26,6 +26,7 @@ class LedgerApiIntegrationTest {
     @Autowired lateinit var mvc: MockMvc
     @Autowired lateinit var db: JdbcTemplate
     @Autowired lateinit var mapper: ObjectMapper
+    @Autowired lateinit var eventConsumer: EventConsumerService
 
     @Test fun `transfer is balanced and idempotent`() {
         val key = UUID.randomUUID().toString()
@@ -53,6 +54,25 @@ class LedgerApiIntegrationTest {
         assertEquals(0, db.queryForObject("SELECT count(*) FROM idempotency_record WHERE idempotency_key=?", Int::class.java, key))
     }
 
+    @Test fun `concurrent same-key requests return one original transfer`() {
+        val pool = Executors.newFixedThreadPool(2)
+        val key = "same-key-${UUID.randomUUID()}"
+        val body = """{"sourceAccountId":"$SOURCE","destinationAccountId":"$DEST","amountMinor":321,"currency":"CAD"}"""
+        try {
+            val gate = java.util.concurrent.CountDownLatch(1)
+            val jobs = (1..2).map { Callable {
+                gate.await()
+                mvc.post("/api/transfers") { header("Idempotency-Key", key); contentType = MediaType.APPLICATION_JSON; content = body }.andReturn().response
+            } }
+            val futures = jobs.map { pool.submit(it) }; gate.countDown()
+            val responses = futures.map { it.get() }
+            assertTrue(responses.all { it.status == 200 })
+            val ids = responses.map { mapper.readTree(it.contentAsString)["id"].asText() }.toSet()
+            assertEquals(1, ids.size)
+            assertEquals(1, db.queryForObject("SELECT count(*) FROM idempotency_record WHERE idempotency_key=?", Int::class.java, key))
+        } finally { pool.shutdownNow() }
+    }
+
     @Test fun `concurrent transfers cannot overspend source account`() {
         val pool = Executors.newFixedThreadPool(2)
         try {
@@ -71,6 +91,15 @@ class LedgerApiIntegrationTest {
             assertEquals(listOf(200, 409), statuses)
             assertTrue(db.queryForObject("SELECT balance_minor FROM account WHERE id=?", Long::class.java, SOURCE)!! >= 0L)
         } finally { pool.shutdownNow() }
+    }
+
+    @Test fun `consumer deduplicates repeated event delivery`() {
+        val eventId = UUID.randomUUID()
+        val aggregateId = UUID.randomUUID()
+        val message = mapper.writeValueAsString(mapOf("eventId" to eventId, "eventType" to "TRANSFER_POSTED", "aggregateId" to aggregateId, "payload" to mapOf("transferId" to aggregateId)))
+        assertTrue(eventConsumer.process(message))
+        assertFalse(eventConsumer.process(message))
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM consumed_event WHERE consumer_name='ledgerlab-audit' AND event_id=?", Int::class.java, eventId))
     }
 
     @Test fun `reconciliation reports a projection discrepancy`() {

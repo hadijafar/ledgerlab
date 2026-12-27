@@ -8,8 +8,21 @@ spring:
   jackson:
     serialization:
       write-dates-as-timestamps: false
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      auto-offset-reset: earliest
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
 server:
   port: ${PORT:8080}
+ledgerlab:
+  kafka:
+    topic: ${KAFKA_TOPIC:ledgerlab.events}
+    group-id: ${KAFKA_GROUP_ID:ledgerlab-ledger-audit}
 management:
   endpoints:
     web:
