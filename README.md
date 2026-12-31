@@ -83,6 +83,7 @@ The amount is in minor units: `5000` means CAD $50.00. Repeating the same key an
 | `POST` | `/api/accounts/{id}/reconciliation` | Run reconciliation for an account |
 | `GET` | `/api/outbox` | Inspect pending/published outbox rows and errors |
 | `GET` | `/api/events/processed` | Inspect events recorded by the deduplicating audit consumer |
+| `GET` | `/api/events/dead-letter` | Inspect Kafka records routed to the dead-letter topic |
 
 A reversal is rejected if it would make the receiving account balance negative. Original journal entries are retained. Transfer results include their journal transaction ID, and the UI can expand an activity item to inspect its debit and credit lines.
 
@@ -90,13 +91,13 @@ A reversal is rejected if it would make the receiving account balance negative. 
 
 Run backend checks with `./gradlew test` and build the frontend with `cd frontend && npm run build`.
 
-PostgreSQL/Testcontainers integration tests verify balanced entries, sequential and simultaneous same-key retries, payload conflicts, insufficient-funds rollback, concurrent overspending prevention, reversal history preservation, consumer deduplication, and reconciliation discrepancy detection. Kafka is exercised locally through Docker Compose; the automated suite does not currently boot a Kafka broker.
+PostgreSQL and Kafka Testcontainers integration tests verify balanced entries, sequential and simultaneous same-key retries, payload conflicts, insufficient-funds rollback, concurrent overspending prevention, reversal history preservation, outbox retry/restart behavior, consumer deduplication, Kafka delivery, dead-letter routing, and reconciliation discrepancy detection.
 
 ## Known gaps and next steps
 
 - Kafka delivery is at-least-once: a broker send can succeed before the database marks an outbox row published, so duplicate messages are possible. The consumer deduplicates by stable event ID in PostgreSQL.
-- Kafka listener processing retries three times with a one-second fixed backoff, then publishes to the corresponding `.DLT` topic. DLT inspection/replay tooling and automated broker-based failure tests are not yet included.
-- Outbox and consumer status are API-only; add a UI view if useful for a demo.
+- Kafka listener processing retries three times with a one-second fixed backoff, then publishes to the corresponding `.DLT` topic. Dead letters are recorded for inspection; replay tooling is not included.
+- Outbox, consumer, and dead-letter status are available in the UI and API.
 - Replace the local demo identity with real authentication only if the project scope later calls for it; the current identity is not production authentication.
 
 No claims of production readiness, regulatory compliance, security certification, or high-scale performance are made.

@@ -8,11 +8,15 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.http.MediaType
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.test.context.ActiveProfiles
+import org.springframework.kafka.core.KafkaTemplate
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.post
 import org.testcontainers.containers.PostgreSQLContainer
+import org.testcontainers.kafka.KafkaContainer
+import org.testcontainers.utility.DockerImageName
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import java.util.UUID
@@ -20,13 +24,16 @@ import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 
 @Testcontainers
-@SpringBootTest
+@SpringBootTest(properties = ["OUTBOX_POLL_DELAY_MS=60000"])
+@ActiveProfiles("kafka")
 @AutoConfigureMockMvc
 class LedgerApiIntegrationTest {
     @Autowired lateinit var mvc: MockMvc
     @Autowired lateinit var db: JdbcTemplate
     @Autowired lateinit var mapper: ObjectMapper
     @Autowired lateinit var eventConsumer: EventConsumerService
+    @Autowired lateinit var dispatcher: OutboxDispatcher
+    @Autowired lateinit var kafkaTemplate: KafkaTemplate<String, String>
 
     @Test fun `transfer is balanced and idempotent`() {
         val key = UUID.randomUUID().toString()
@@ -93,6 +100,54 @@ class LedgerApiIntegrationTest {
         } finally { pool.shutdownNow() }
     }
 
+    @Test fun `outbox retries after failure and survives dispatcher restart`() {
+        val eventId = UUID.randomUUID()
+        val aggregateId = UUID.randomUUID()
+        db.update("INSERT INTO outbox_event(id,event_type,aggregate_id,payload) VALUES (?, 'TEST_EVENT', ?, '{\"test\":true}'::jsonb)", eventId, aggregateId)
+        val failing = object : EventPublisher {
+            override fun publish(id: UUID, type: String, aggregateId: UUID, payload: String) { throw IllegalStateException("broker unavailable") }
+        }
+        OutboxDispatcher(db, failing).dispatchBatch()
+        val failed = db.queryForMap("SELECT published_at,attempt_count,last_error FROM outbox_event WHERE id=?", eventId)
+        assertNull(failed["published_at"])
+        assertEquals(1, (failed["attempt_count"] as Number).toInt())
+        assertEquals("broker unavailable", failed["last_error"])
+
+        val succeeding = object : EventPublisher {
+            override fun publish(id: UUID, type: String, aggregateId: UUID, payload: String) { }
+        }
+        OutboxDispatcher(db, succeeding).dispatchBatch()
+        val retried = db.queryForMap("SELECT published_at,attempt_count,last_error FROM outbox_event WHERE id=?", eventId)
+        assertNotNull(retried["published_at"])
+        assertEquals(2, (retried["attempt_count"] as Number).toInt())
+        assertNull(retried["last_error"])
+    }
+
+    @Test fun `kafka outbox delivery reaches idempotent consumer`() {
+        val body = """{"sourceAccountId":"$SOURCE","destinationAccountId":"$DEST","amountMinor":222,"currency":"CAD"}"""
+        val response = mvc.post("/api/transfers") { header("Idempotency-Key", "kafka-${UUID.randomUUID()}"); contentType = MediaType.APPLICATION_JSON; content = body }.andReturn().response
+        assertEquals(200, response.status)
+        val transferId = UUID.fromString(mapper.readTree(response.contentAsString)["id"].asText())
+        val eventId = db.queryForObject("SELECT id FROM outbox_event WHERE aggregate_id=?", UUID::class.java, transferId)!!
+        dispatcher.dispatchBatch()
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+        while (System.nanoTime() < deadline && db.queryForObject("SELECT count(*) FROM consumed_event WHERE event_id=?", Int::class.java, eventId) == 0) Thread.sleep(100)
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM consumed_event WHERE event_id=?", Int::class.java, eventId))
+        assertNotNull(db.queryForObject("SELECT published_at FROM outbox_event WHERE id=?", java.sql.Timestamp::class.java, eventId))
+    }
+
+    @Test fun `invalid kafka event is routed to inspectable dead-letter record`() {
+        kafkaTemplate.send("ledgerlab.events", "bad-event", "not-json").get(5, java.util.concurrent.TimeUnit.SECONDS)
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15)
+        var count = 0
+        while (System.nanoTime() < deadline && count == 0) {
+            count = db.queryForObject("SELECT count(*) FROM dead_letter_event WHERE original_topic='ledgerlab.events'", Int::class.java) ?: 0
+            if (count == 0) Thread.sleep(200)
+        }
+        assertEquals(1, count)
+        assertTrue(db.queryForObject("SELECT error_message FROM dead_letter_event WHERE original_topic='ledgerlab.events'", String::class.java)!!.isNotBlank())
+    }
+
     @Test fun `consumer deduplicates repeated event delivery`() {
         val eventId = UUID.randomUUID()
         val aggregateId = UUID.randomUUID()
@@ -135,10 +190,12 @@ class LedgerApiIntegrationTest {
         @Container @JvmStatic val postgres = PostgreSQLContainer<Nothing>("postgres:16-alpine").apply {
             withDatabaseName("ledgerlab"); withUsername("ledgerlab"); withPassword("ledgerlab")
         }
+        @Container @JvmStatic val kafka = KafkaContainer(DockerImageName.parse("apache/kafka:3.9.1"))
         @JvmStatic @DynamicPropertySource fun properties(registry: DynamicPropertyRegistry) {
             registry.add("spring.datasource.url", postgres::getJdbcUrl)
             registry.add("spring.datasource.username", postgres::getUsername)
             registry.add("spring.datasource.password", postgres::getPassword)
+            registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers)
         }
     }
 }

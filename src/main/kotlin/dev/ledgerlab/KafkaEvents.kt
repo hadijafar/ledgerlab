@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Profile
 import org.springframework.kafka.annotation.KafkaListener
+import org.springframework.messaging.handler.annotation.Header
+import org.springframework.kafka.support.KafkaHeaders
 import org.springframework.kafka.core.KafkaTemplate
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -48,7 +50,7 @@ class EventConsumerService(private val db: JdbcTemplate, private val mapper: Obj
 @Profile("kafka")
 class KafkaListenerFailurePolicy {
     @Bean fun kafkaErrorHandler(template: KafkaTemplate<String, String>) = DefaultErrorHandler(
-        DeadLetterPublishingRecoverer(template) { record, _ -> TopicPartition("${'$'}{record.topic()}.DLT", record.partition()) },
+        DeadLetterPublishingRecoverer(template) { record, _ -> TopicPartition(record.topic() + ".DLT", record.partition()) },
         FixedBackOff(1000L, 3L)
     )
 }
@@ -58,4 +60,16 @@ class KafkaListenerFailurePolicy {
 class KafkaEventListener(private val consumer: EventConsumerService) {
     @KafkaListener(topics = ["${'$'}{ledgerlab.kafka.topic:ledgerlab.events}"], groupId = "${'$'}{ledgerlab.kafka.group-id:ledgerlab-ledger-audit}")
     fun onEvent(message: String) { consumer.process(message) }
+}
+
+@Component
+@Profile("kafka")
+class DeadLetterAuditListener(
+    private val db: JdbcTemplate,
+    @Value("${'$'}{ledgerlab.kafka.topic:ledgerlab.events}") private val topic: String
+) {
+    @KafkaListener(topics = ["${'$'}{ledgerlab.kafka.topic:ledgerlab.events}.DLT"], groupId = "${'$'}{ledgerlab.kafka.group-id:ledgerlab-ledger-audit}.dlt")
+    fun onDeadLetter(message: String, @Header(name = KafkaHeaders.DLT_EXCEPTION_MESSAGE, required = false) error: String?) {
+        db.update("INSERT INTO dead_letter_event(id,original_topic,payload,error_message) VALUES (?,?,?,?)", UUID.randomUUID(), topic, message, error?.take(2000))
+    }
 }

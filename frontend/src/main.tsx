@@ -6,6 +6,9 @@ type Account = { id: string; name: string; currency: string; status: string; bal
 type Transfer = { id: string; journalTransactionId: string; sourceAccountId: string; destinationAccountId: string; amountMinor: number; currency: string; status: string; reversalOfTransferId?: string | null };
 type JournalLine = { journalTransactionId: string; type: string; accountId: string; side: string; amountMinor: number; currency: string };
 type Reconciliation = { status: string; expectedBalanceMinor: number; actualBalanceMinor: number; differenceMinor: number };
+type OutboxEvent = { id: string; eventType: string; aggregateId: string; publishedAt: string | null; attemptCount: number; lastError: string | null };
+type ProcessedEvent = { eventId: string; eventType: string; processedAt: string };
+type DeadLetter = { id: string; originalTopic: string; errorMessage: string | null; receivedAt: string };
 const money = (n: number) => new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD' }).format(n / 100);
 
 function App() {
@@ -18,6 +21,10 @@ function App() {
   const [busy, setBusy] = React.useState(false);
   const [journals, setJournals] = React.useState<Record<string, JournalLine[]>>({});
   const [reconciliations, setReconciliations] = React.useState<Record<string, Reconciliation>>({});
+  const [outbox, setOutbox] = React.useState<OutboxEvent[]>([]);
+  const [processed, setProcessed] = React.useState<ProcessedEvent[]>([]);
+  const [deadLetters, setDeadLetters] = React.useState<DeadLetter[]>([]);
+  const [eventsLoaded, setEventsLoaded] = React.useState(false);
 
   async function load() {
     try {
@@ -56,6 +63,16 @@ function App() {
     if (!r.ok) { setNotice(result.message || 'Reconciliation failed'); return; }
     setReconciliations(old => ({ ...old, [a.id]: result }));
   }
+  async function refreshProcessing() {
+    try {
+      const [o, p, d] = await Promise.all([
+        fetch('/api/outbox').then(r => r.json()),
+        fetch('/api/events/processed').then(r => r.json()),
+        fetch('/api/events/dead-letter').then(r => r.json()),
+      ]);
+      setOutbox(o); setProcessed(p); setDeadLetters(d); setEventsLoaded(true);
+    } catch { setNotice('Could not load event processing status.'); }
+  }
 
   return <main>
     <header><div className="brand">LL</div><div><p className="eyebrow">EDUCATIONAL FINANCIAL SYSTEM</p><h1>LedgerLab</h1></div><span className="pill">DEMO ENVIRONMENT · NO REAL MONEY</span></header>
@@ -69,6 +86,12 @@ function App() {
         <button disabled={busy || !accounts.length || src === dst}>{busy ? 'Posting…' : 'Post transfer →'}</button>{notice && <p className="notice" role="status">{notice}</p>}
       </form></article>
       <article className="panel"><p className="eyebrow">ACTIVITY</p><h2>Recent transfers</h2>{activity.length ? activity.map(t => <React.Fragment key={t.id}><div className="row"><div><b>{t.reversalOfTransferId ? 'Reversal' : 'Transfer'}</b><small>{t.id.slice(0, 8)} · {t.status}</small></div><div className="right"><b>{money(t.amountMinor)}</b><button className="link" onClick={() => void inspectJournal(t)}>Journal</button>{t.status === 'POSTED' && !t.reversalOfTransferId && <button className="link" onClick={() => void reverse(t)}>Reverse</button>}</div></div>{journals[t.id] && <div className="journal">{journals[t.id].map((line, i) => <p key={i}>{line.side} · account {line.accountId.slice(0, 8)} · {money(line.amountMinor)}</p>)}</div>}</React.Fragment>) : <p className="empty">No transfers yet. Make one above to see ledger activity.</p>}</article>
+    </section>
+    <section className="panel processing"><div className="processing-head"><div><p className="eyebrow">EVENT DELIVERY</p><h2>Outbox & processing</h2></div><button className="secondary" onClick={() => void refreshProcessing()}>{eventsLoaded ? 'Refresh status' : 'Load status'}</button></div>
+      {eventsLoaded ? <><p className="processing-summary">{outbox.filter(e => !e.publishedAt).length} pending · {processed.length} processed receipts · {deadLetters.length} dead-lettered</p>
+        {outbox.slice(0, 5).map(e => <div className="row" key={e.id}><div><b>{e.eventType}</b><small>{e.id.slice(0, 8)} · attempts {e.attemptCount}</small>{e.lastError && <small className="failure">{e.lastError}</small>}</div><div className="right"><b>{e.publishedAt ? 'Published' : 'Pending'}</b></div></div>)}
+        {deadLetters.slice(0, 3).map(e => <div className="dead-letter" key={e.id}><b>Dead letter · {e.originalTopic}</b><small>{e.errorMessage || 'No error details available'}</small></div>)}
+      </> : <p className="empty">Load status to inspect outbox attempts, consumer receipts, and dead-letter errors.</p>}
     </section>
     <footer>LedgerLab is an educational simulation. It does not connect to banks or move real money.</footer>
   </main>;
